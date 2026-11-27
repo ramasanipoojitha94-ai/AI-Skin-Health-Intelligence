@@ -103,7 +103,7 @@ def get_owned_conversation(
 
 def ask_groq(messages: list) -> str:
     api_key = os.getenv("GROQ_API_KEY")
-
+    "User-Agent": "DermaLytix/1.0",
     if not api_key:
         logger.error("GROQ_API_KEY is missing.")
 
