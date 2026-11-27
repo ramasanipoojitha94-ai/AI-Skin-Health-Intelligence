@@ -103,7 +103,7 @@ def get_owned_conversation(
 
 def ask_groq(messages: list) -> str:
     api_key = os.getenv("GROQ_API_KEY")
-    "User-Agent": "DermaLytix/1.0",
+
     if not api_key:
         logger.error("GROQ_API_KEY is missing.")
 
@@ -129,7 +129,8 @@ def ask_groq(messages: list) -> str:
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "User-Agent": "DermaLytix/1.0"
         },
         method="POST"
     )
@@ -155,7 +156,11 @@ def ask_groq(messages: list) -> str:
         return assistant_text.strip()
 
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        error_body = exc.read().decode(
+            "utf-8",
+            errors="replace"
+        )
+
         logger.error(
             "Groq API error %s: %s",
             exc.code,
@@ -226,7 +231,6 @@ def decode_image(image_data: str) -> str:
         if len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("Image too large.")
 
-        # Return the complete data URI for Groq vision.
         return image_data
 
     except Exception:
@@ -401,7 +405,6 @@ def send_message(
 
     model_messages.append(current_message)
 
-    # Generate AI response using Groq.
     assistant_text = ask_groq(model_messages)
 
     try:
