@@ -1,3 +1,4 @@
+
 import os
 import base64
 import json
@@ -5,7 +6,7 @@ import logging
 import urllib.request
 import urllib.error
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_HISTORY_MESSAGES = 20
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 SYSTEM_INSTRUCTIONS = """
 You are DermaLytix AI, an intelligent and friendly AI assistant.
@@ -98,79 +101,101 @@ def get_owned_conversation(
     return conversation
 
 
-def ask_ollama(messages: list) -> str:
-    ollama_url = os.getenv(
-        "OLLAMA_URL",
-        "http://127.0.0.1:11434/api/chat"
-    )
+def ask_groq(messages: list) -> str:
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        logger.error("GROQ_API_KEY is missing.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="AI service is not configured on the server."
+        )
 
     model_name = os.getenv(
-        "OLLAMA_MODEL",
-        "qwen2.5vl:3b"
+        "GROQ_MODEL",
+        "qwen/qwen3.8-27b"
     )
 
     payload = {
         "model": model_name,
         "messages": messages,
-        "stream": False,
-        "options": {
-            "num_predict": 1200,
-            "temperature": 0.4
-        }
+        "temperature": 0.4,
+        "max_completion_tokens": 1200
     }
 
     request = urllib.request.Request(
-        ollama_url,
+        GROQ_API_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
         method="POST"
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=90) as response:
             result = json.loads(
                 response.read().decode("utf-8")
             )
 
         assistant_text = (
-            result.get("message", {})
+            result.get("choices", [{}])[0]
+            .get("message", {})
             .get("content", "")
-            .strip()
         )
 
-        if not assistant_text:
+        if not isinstance(assistant_text, str) or not assistant_text.strip():
             raise HTTPException(
                 status_code=502,
-                detail="Ollama returned an empty response."
+                detail="The AI service returned an empty response."
             )
 
-        return assistant_text
+        return assistant_text.strip()
 
     except urllib.error.HTTPError as exc:
-        logger.error("Ollama HTTP error: %s", exc.code)
+        error_body = exc.read().decode("utf-8", errors="replace")
+        logger.error(
+            "Groq API error %s: %s",
+            exc.code,
+            error_body[:1000]
+        )
+
+        if exc.code == 429:
+            raise HTTPException(
+                status_code=503,
+                detail="AI service is busy. Please try again later."
+            )
+
+        if exc.code in (401, 403):
+            raise HTTPException(
+                status_code=502,
+                detail="AI service authentication failed. Check server configuration."
+            )
 
         raise HTTPException(
             status_code=502,
-            detail=f"Ollama error {exc.code}. Check the model configuration."
+            detail="The AI service could not process your message."
         )
 
     except urllib.error.URLError:
-        logger.exception("Could not connect to Ollama.")
+        logger.exception("Could not connect to Groq.")
 
         raise HTTPException(
             status_code=503,
-            detail="Cannot connect to Ollama. Make sure Ollama is running."
+            detail="Unable to connect to the AI service."
         )
 
     except HTTPException:
         raise
 
     except Exception:
-        logger.exception("Unexpected Ollama error.")
+        logger.exception("Unexpected Groq API error.")
 
         raise HTTPException(
             status_code=502,
-            detail="Could not get a response from the local AI model."
+            detail="Could not get a response from the AI service."
         )
 
 
@@ -201,7 +226,8 @@ def decode_image(image_data: str) -> str:
         if len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("Image too large.")
 
-        return encoded_image
+        # Return the complete data URI for Groq vision.
+        return image_data
 
     except Exception:
         raise HTTPException(
@@ -312,7 +338,7 @@ def send_message(
     )
 
     user_text = data.content.strip()
-    encoded_image = None
+    image_data = None
 
     if not user_text and not data.image_data:
         raise HTTPException(
@@ -321,7 +347,7 @@ def send_message(
         )
 
     if data.image_data:
-        encoded_image = decode_image(data.image_data)
+        image_data = decode_image(data.image_data)
 
     previous_messages = (
         db.query(ChatMessage)
@@ -350,20 +376,33 @@ def send_message(
                 "content": message.content
             })
 
+    message_text = user_text or (
+        "Please describe what you can observe in this image."
+    )
+
     current_message = {
         "role": "user",
-        "content": user_text or (
-            "Please describe what you can observe in this image."
-        )
+        "content": message_text
     }
 
-    if encoded_image:
-        current_message["images"] = [encoded_image]
+    if image_data:
+        current_message["content"] = [
+            {
+                "type": "text",
+                "text": message_text
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": image_data
+                }
+            }
+        ]
 
     model_messages.append(current_message)
 
-    # Generate the AI response before saving the messages.
-    assistant_text = ask_ollama(model_messages)
+    # Generate AI response using Groq.
+    assistant_text = ask_groq(model_messages)
 
     try:
         saved_user_text = user_text or "[Image uploaded]"
